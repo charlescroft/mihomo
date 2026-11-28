@@ -13,6 +13,7 @@ import (
 	gost "github.com/metacubex/mihomo/transport/gost"
 	"github.com/metacubex/mihomo/transport/jls"
 	"github.com/metacubex/mihomo/transport/kcptun"
+	"github.com/metacubex/mihomo/transport/monolite"
 	"github.com/metacubex/mihomo/transport/restls"
 	"github.com/metacubex/mihomo/transport/shadowtls"
 	obfs "github.com/metacubex/mihomo/transport/simple-obfs"
@@ -38,6 +39,7 @@ type ShadowSocks struct {
 	restlsConfig    *restls.Config
 	jlsConfig       *jls.ClientConfig
 	kcptunClient    *kcptun.Client
+	udpAddr         string
 }
 
 type ShadowSocksOption struct {
@@ -234,7 +236,11 @@ func (ss *ShadowSocks) DialContext(ctx context.Context, metadata *C.Metadata) (_
 }
 
 func (ss *ShadowSocks) listenPacketContext(ctx context.Context) (net.PacketConn, net.Addr, error) {
-	addr, err := resolveUDPAddr(ctx, "udp", ss.addr, ss.prefer)
+	targetAddr := ss.addr
+	if ss.udpAddr != "" {
+		targetAddr = ss.udpAddr
+	}
+	addr, err := resolveUDPAddr(ctx, "udp", targetAddr, ss.prefer)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -300,10 +306,30 @@ func (ss *ShadowSocks) Close() error {
 
 func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 	addr := net.JoinHostPort(option.Server, strconv.Itoa(option.Port))
-	method, err := shadowsocks.CreateMethod(option.Cipher, shadowsocks.MethodOptions{
-		Password: option.Password,
-		TimeFunc: ntp.Now,
-	})
+	var method shadowsocks.Method
+	var err error
+	var udpAddr string
+	if option.Plugin == "monolite" {
+		method, err = monolite.NewMethod(option.Cipher, shadowsocks.MethodOptions{
+			Password: option.Password,
+			TimeFunc: ntp.Now,
+		})
+		if err == nil && option.PluginOpts != nil {
+			type monoliteOption struct {
+				UDPPort int `obfs:"udp-port,omitempty"`
+			}
+			var mOpts monoliteOption
+			dec := structure.NewDecoder(structure.Option{TagName: "obfs", WeaklyTypedInput: true})
+			if decErr := dec.Decode(option.PluginOpts, &mOpts); decErr == nil && mOpts.UDPPort > 0 {
+				udpAddr = net.JoinHostPort(option.Server, strconv.Itoa(mOpts.UDPPort))
+			}
+		}
+	} else {
+		method, err = shadowsocks.CreateMethod(option.Cipher, shadowsocks.MethodOptions{
+			Password: option.Password,
+			TimeFunc: ntp.Now,
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("ss %s cipher: %s initialize error: %w", addr, option.Cipher, err)
 	}
@@ -519,6 +545,7 @@ func NewShadowSocks(option ShadowSocksOption) (*ShadowSocks, error) {
 		restlsConfig:    restlsConfig,
 		jlsConfig:       jlsConfig,
 		kcptunClient:    kcptunClient,
+		udpAddr:         udpAddr,
 	}
 	outbound.dialer = option.NewDialer(outbound.DialOptions())
 	return outbound, nil
